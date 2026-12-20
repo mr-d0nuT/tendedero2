@@ -4,10 +4,23 @@ import Combine
 import Quartz
 import ServiceManagement
 import SwiftUI
+import TendederoCore
+import UserNotifications
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private let line = Line()
+    private var store: AppStore!
+    private let desktopDrop = DesktopDropState()
+    private var workspaceWindow: NSWindow?
+    private var ideaPopover: NSPopover?
+    private var reminderPopover: NSPopover?
+    private var windowCaptureWindow: NSWindow?
+    private var lastExternalDragPasteboardChangeCount: Int?
+    private var lastContentDropAt = Date.distantPast
+    private var externalDragGraceUntil = Date.distantPast
+    private var pendingWindowDrag: (snapshot: ExternalWindowSnapshot, bundleIdentifier: String, appName: String, startedAt: Date, startMouse: NSPoint, maxDistance: Double, targetEnteredAt: Date?)?
+    private var wasMouseDown = false
     private var panel: LinePanel!
     private var statusItem: NSStatusItem!
     private var watcher: ScreenshotWatcher!
@@ -96,9 +109,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let host = NSHostingView(rootView: LineView(line: line))
+        let workspaceDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Tendedero/Workspace", isDirectory: true)
+        _ = try? BrowserBridge.repairExistingConnection(dataDirectory: workspaceDir)
+        store = AppStore(directory: workspaceDir)
+        store.showDesktopLine = { [weak self] in
+            guard let self else { return }
+            self.tuckedByHand = false
+            self.desktopDrop.mode = self.store.pending.isEmpty ? .captures : .tasks
+            self.syncPanelLayout()
+            self.panel.placeOnScreen()
+            self.updateCapacity()
+            self.wanted = true
+            self.refresh()
+            self.reveal(pinned: !self.store.pinned)
+        }
+        store.showMainWindow = { [weak self] in
+            self?.openWorkspace()
+        }
+        store.onExternalDropAccepted = { [weak self] in
+            guard let self else { return }
+            self.lastContentDropAt = Date()
+            self.desktopDrop.mode = .tasks
+            self.syncPanelLayout()
+            self.panel.placeOnScreen()
+            if !self.isRevealed {
+                self.reveal(pinned: true)
+            }
+        }
+        store.desktopLinePreferencesChanged = { [weak self] pinned, verticalPosition in
+            guard let self else { return }
+            Self.keepsDown = pinned
+            self.panel.verticalPosition = verticalPosition
+            self.syncPanelLayout()
+            self.panel.placeOnScreen()
+            self.tuckedByHand = false
+            if pinned {
+                self.wanted = true
+                self.refresh()
+                self.reveal()
+            }
+        }
+        if store.pinned { Self.keepsDown = true }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
+
+        let host = NSHostingView(rootView: LineView(line: line, store: store, desktopDrop: desktopDrop))
         host.sizingOptions = []
         panel = LinePanel(content: host)
+        panel.verticalPosition = store.desktopLineVerticalPosition
+        syncPanelLayout()
         panel.placeOnScreen()
         updateCapacity()
 
@@ -174,6 +235,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         line.onHold = { [weak self] id in self?.hold(id) }
         line.onHangBack = { id in Held.hangBack(id) }
         line.onUndoableAction = { [weak self] in self?.keepUndoAtPointer() }
+        line.onPromoteToWorkspace = { [weak self] id in self?.promoteToWorkspace(id) }
+
+        desktopDrop.$mode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncPanelLayout()
+                self?.panel.placeOnScreen()
+            }
+            .store(in: &cancellables)
+        store.$tasks
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.syncPanelLayout()
+                self?.panel.placeOnScreen()
+                self?.updateStatusIcon()
+            }
+            .store(in: &cancellables)
 
         line.$items
             .receive(on: RunLoop.main)
@@ -893,7 +971,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             revealRects(RevealArea.current, on: screen).contains { NSMouseInRect(mouse, $0, false) }
         } ?? false
 
+        let hasAnyItem = line.liveCount > 0 || !store.pending.isEmpty
         guard isRevealed else {
+            desktopDrop.setExternalDragActive(false)
+            desktopDrop.setExternalDragTargeted(false)
+            pendingWindowDrag = nil
+            wasMouseDown = NSEvent.pressedMouseButtons & 1 != 0
             holdPutBackKey(false)
             holdPhotoKeys(over: nil)
             holdSelectionKeys(false)
@@ -904,7 +987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // never stops.
             // An empty line stays up there: only the shortcut and the menu
             // bring it down on purpose.
-            if line.liveCount > 0, Self.opensFromMenuBar, let screen = screenUnderPointer,
+            if hasAnyItem, Self.opensFromMenuBar, let screen = screenUnderPointer,
                inRevealBand, !menuBarSuppressed, !AreaEditor.isOpen {
                 // The wait counts only while the pointer rests: moving on
                 // starts it again.
@@ -948,31 +1031,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        trackExternalDrag(mouse: mouse, now: now)
         updateMousePassThrough(mouse)
-        updateZoom(mouse)
+        if desktopDrop.mode == .captures {
+            updateZoom(mouse)
+        } else {
+            zoom.hide()
+        }
 
         // The line's zone runs from its lowest point up to the top of the
-        // screen, menu bar included, so moving up never hides it.
+        // screen, menu bar included, so moving up never hides it (when near top).
         var zone = panel.frame
-        if let screen = panel.screen { zone.size.height = screen.frame.maxY - zone.minY }
+        if store.desktopLineVerticalPosition < 0.25, let screen = panel.screen {
+            zone.size.height = screen.frame.maxY - zone.minY
+        }
         let inside = NSMouseInRect(mouse, zone, false)
         // While searching, the keys belong to the search field: Space and
         // Delete type, and ⌘Z undoes typing.
         let searching = searchBar?.isShown == true
         let atUndoAnchor = isAtUndoAnchor(mouse)
         if inside && pinned && !searching { pinned = false }
-        holdPutBackKey((inside || atUndoAnchor) && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
-        holdPhotoKeys(over: inside && !searching ? photo(under: mouse) : nil)
-        holdSelectionKeys(inside && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
+        let capturesFocused = desktopDrop.mode == .captures
+        holdPutBackKey(capturesFocused && (inside || atUndoAnchor) && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
+        holdPhotoKeys(over: capturesFocused && inside && !searching ? photo(under: mouse) : nil)
+        holdSelectionKeys(capturesFocused && inside && !searching && !GrabView.isShowingMenu && !Share.shared.isOpen)
         watchKeyboard(now: now)
         // Gaps left by discarded photos close once the pointer moves away.
         if !inside { line.closeGaps() }
 
         // A search keeps the line down until Escape or a click elsewhere, and
         // Keep the line down while something hangs on it.
-        let keptDown = Self.keepsDown && line.liveCount > 0
+        let keptDown = store.pinned || (Self.keepsDown && (line.liveCount > 0 || !store.pending.isEmpty))
+        let dragBusy = desktopDrop.externalDragActive || store.dragTargeted || now < externalDragGraceUntil || store.draggingTaskID != nil
         let busy = keptDown || pinned || searching || atUndoAnchor || GrabView.isDragging || GrabView.isShowingMenu || Share.shared.isOpen
-            || line.pressedID != nil || now < peekUntil
+            || line.pressedID != nil || now < peekUntil || dragBusy
         if inside || busy {
             awaySince = nil
         } else {
@@ -989,7 +1081,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// screen app or another desktop, comes back down where it was once
     /// that is over. Not after you put it away, and not while empty.
     private func comeBackIfKeptDown(now: Date) {
-        guard Self.keepsDown, !tuckedByHand, line.liveCount > 0, !AreaEditor.isOpen,
+        let shouldKeep = store.pinned || (Self.keepsDown && (line.liveCount > 0 || !store.pending.isEmpty))
+        guard shouldKeep, !tuckedByHand, !AreaEditor.isOpen,
               now.timeIntervalSince(keepDownCheckedAt) >= 0.5 else { return }
         keepDownCheckedAt = now
         guard let screen = panel.screen ?? LinePanel.screenUnderPointer(),
@@ -1034,9 +1127,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !GrabView.isDragging else { return }
         let local = panel.convertPoint(fromScreen: mouse)
         let flipped = CGPoint(x: local.x, y: panel.frame.height - local.y)
-        let overPhoto = line.hitRects.values.contains { $0.insetBy(dx: -4, dy: -4).contains(flipped) }
-        if panel.ignoresMouseEvents == overPhoto {
-            panel.ignoresMouseEvents = !overPhoto
+        let overCapture = desktopDrop.mode == .captures && line.hitRects.values.contains { $0.insetBy(dx: -4, dy: -4).contains(flipped) }
+        let overTask = desktopDrop.mode == .tasks && desktopDrop.taskHitRects.contains { $0.insetBy(dx: -6, dy: -6).contains(flipped) }
+        let overSwitcher = !store.pending.isEmpty && desktopDrop.switcherRect.insetBy(dx: -4, dy: -4).contains(flipped)
+        let dragActive = desktopDrop.externalDragActive || store.dragTargeted || Date() < externalDragGraceUntil
+        let overDrop = dragActive && desktopDrop.dropTargetRect.insetBy(dx: -18, dy: -12).contains(flipped)
+        let accepts = overCapture || overTask || overSwitcher || overDrop || store.draggingTaskID != nil
+        if panel.ignoresMouseEvents == accepts {
+            panel.ignoresMouseEvents = !accepts
         }
     }
 
@@ -1563,7 +1661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// does not look broken.
     private func updateStatusIcon() {
         let on = ClipboardWatcher.isEnabled
-        let count = line.liveCount
+        let count = line.liveCount + store.pending.count
         let description = on ? L("Tendedero, hanging copied images") : "Tendedero"
         let state = count == 0 ? L("The line is empty") : String(format: L("%d on the line"), count)
         let image = NSImage(systemSymbolName: on ? "tshirt.fill" : "tshirt",
@@ -1632,6 +1730,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !Held.heldIDs.isEmpty {
             menu.addItem(ClosureMenuItem(L("Hang everything back")) { Held.hangEverythingBack() })
         }
+
+        // Spatial Workspace & Hang Later features.
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: L("Workspace")))
+        menu.addItem(ClosureMenuItem(L("Open Workspace…")) { [weak self] in
+            self?.openWorkspace(destination: .line)
+        })
+        let spikeCount = store.spiked.count
+        let spikeTitle = spikeCount > 0 ? String(format: L("Done Spike (%d)…"), spikeCount) : L("Done Spike…")
+        menu.addItem(ClosureMenuItem(spikeTitle) { [weak self] in
+            self?.openWorkspace(destination: .spike)
+        })
+        menu.addItem(ClosureMenuItem(L("Hang an Idea…")) { [weak self] in
+            self?.showIdeaPopover()
+        })
+        menu.addItem(ClosureMenuItem(L("Hang a Reminder…")) { [weak self] in
+            self?.showReminderPopover()
+        })
+        menu.addItem(ClosureMenuItem(L("Capture App Window…")) { [weak self] in
+            self?.openWindowCapture()
+        })
+        menu.addItem(ClosureMenuItem(L("Connect Chrome…")) { [weak self] in
+            self?.openWorkspace(destination: .line)
+            self?.store.showingGuide = true
+        })
+        menu.addItem(ClosureMenuItem(L("Workspace Settings…")) { [weak self] in
+            self?.openWorkspace(destination: .line)
+            self?.store.showingSettings = true
+        })
 
         // Where screenshots and other images come from, together.
         menu.addItem(.separator())
@@ -1980,6 +2107,256 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
         QuickLook.shared.release(panel)
+    }
+
+    // MARK: Workspace, Done Spike & External Drag Capture
+
+    private func syncPanelLayout() {
+        guard panel != nil else { return }
+        let needsTall = (desktopDrop.mode == .tasks && !store.pending.isEmpty)
+            || desktopDrop.externalDragActive
+            || store.dragTargeted
+        panel.heightOverride = needsTall ? max(Layout.panelHeight, 304) : (store.pending.isEmpty ? nil : max(Layout.panelHeight, 250))
+        panel.verticalPosition = store.desktopLineVerticalPosition
+    }
+
+    private func trackExternalDrag(mouse: NSPoint, now: Date) {
+        let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
+        defer { wasMouseDown = mouseDown }
+
+        let dragPasteboard = NSPasteboard(name: .drag)
+        let hasSupportedPasteboard: Bool = {
+            guard mouseDown, store.draggingTaskID == nil, !GrabView.isDragging else { return false }
+            let changeCount = dragPasteboard.changeCount
+            if changeCount == lastExternalDragPasteboardChangeCount { return desktopDrop.externalDragActive }
+            lastExternalDragPasteboardChangeCount = changeCount
+            let types = dragPasteboard.types ?? []
+            return types.contains { DropSupport.accepts(typeIdentifier: $0.rawValue) }
+        }()
+
+        // Detect dragging an external app window's title bar onto the drop target.
+        if mouseDown && !wasMouseDown && store.draggingTaskID == nil && !GrabView.isDragging {
+            if let frontmost = NSWorkspace.shared.frontmostApplication,
+               let bundle = frontmost.bundleIdentifier,
+               bundle != Bundle.main.bundleIdentifier,
+               bundle != "com.apple.dock",
+               bundle != "com.apple.WindowManager",
+               let snapshot = ExternalWindowPosition.snapshot(at: mouse, processIdentifier: frontmost.processIdentifier) {
+                let appName = frontmost.localizedName ?? bundle
+                pendingWindowDrag = (snapshot, bundle, appName, now, mouse, 0, nil)
+            }
+        }
+
+        let local = panel.convertPoint(fromScreen: mouse)
+        let flipped = CGPoint(x: local.x, y: panel.frame.height - local.y)
+        let insideDrop = desktopDrop.dropTargetRect.insetBy(dx: -18, dy: -12).contains(flipped)
+
+        if mouseDown, var drag = pendingWindowDrag {
+            drag.maxDistance = max(drag.maxDistance, hypot(mouse.x - drag.startMouse.x, mouse.y - drag.startMouse.y))
+            if insideDrop {
+                if drag.targetEnteredAt == nil { drag.targetEnteredAt = now }
+            } else {
+                drag.targetEnteredAt = nil
+            }
+            pendingWindowDrag = drag
+            let windowDragActive = drag.maxDistance >= 18
+            desktopDrop.setExternalDragActive(hasSupportedPasteboard || windowDragActive)
+            desktopDrop.setExternalDragTargeted(windowDragActive && insideDrop)
+            if windowDragActive || hasSupportedPasteboard {
+                syncPanelLayout()
+                panel.placeOnScreen()
+            }
+        } else if !mouseDown {
+            if let drag = pendingWindowDrag {
+                pendingWindowDrag = nil
+                let dwell = drag.targetEnteredAt.map { now.timeIntervalSince($0) } ?? 0
+                let duration = now.timeIntervalSince(drag.startedAt)
+                if WindowDropIntent.qualifies(maximumDistance: drag.maxDistance,
+                                              duration: duration,
+                                              targetDwell: dwell,
+                                              isInsideTarget: insideDrop) {
+                    let startedAt = drag.startedAt
+                    let snapshot = drag.snapshot
+                    let bundleID = drag.bundleIdentifier
+                    let appName = drag.appName
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        guard let self, self.lastContentDropAt < startedAt else { return }
+                        Task { @MainActor in
+                            await self.captureAndRestoreDraggedWindow(snapshot, bundleIdentifier: bundleID, appName: appName)
+                        }
+                    }
+                }
+            }
+            if wasMouseDown && desktopDrop.externalDragActive {
+                externalDragGraceUntil = now.addingTimeInterval(0.5)
+            }
+            desktopDrop.setExternalDragActive(false)
+            desktopDrop.setExternalDragTargeted(false)
+        } else {
+            desktopDrop.setExternalDragActive(hasSupportedPasteboard)
+            desktopDrop.setExternalDragTargeted(false)
+            if hasSupportedPasteboard {
+                syncPanelLayout()
+                panel.placeOnScreen()
+            }
+        }
+    }
+
+    private func captureAndRestoreDraggedWindow(_ snapshot: ExternalWindowSnapshot, bundleIdentifier: String, appName: String) async {
+        do {
+            guard let captured = try await WindowCaptureService.captureBestWindow(
+                bundleIdentifier: bundleIdentifier,
+                preferredWindowID: snapshot.windowID
+            ) else { return }
+            guard store.importAppWindow(
+                title: captured.title.isEmpty ? appName : captured.title,
+                appName: appName,
+                bundleIdentifier: bundleIdentifier,
+                screenshot: captured.pngData
+            ) else { return }
+            desktopDrop.mode = .tasks
+            syncPanelLayout()
+            panel.placeOnScreen()
+            restoreDraggedWindowPosition(snapshot, promptIfNeeded: true, remainingAttempts: 120)
+        } catch {
+            store.error = error.localizedDescription
+        }
+    }
+
+    private func restoreDraggedWindowPosition(_ snapshot: ExternalWindowSnapshot, promptIfNeeded: Bool, remainingAttempts: Int) {
+        switch ExternalWindowPosition.restore(snapshot, promptForPermission: promptIfNeeded) {
+        case .restored:
+            return
+        case .permissionRequired, .unavailable:
+            guard remainingAttempts > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.restoreDraggedWindowPosition(snapshot, promptIfNeeded: false, remainingAttempts: remainingAttempts - 1)
+            }
+        }
+    }
+
+    private func promoteToWorkspace(_ id: UUID) {
+        guard let item = line.items.first(where: { $0.id == id && !$0.isSecret }) else { return }
+        if isText(item.url), let note = Note.cached(item.url) {
+            if let link = note.link {
+                store.add(title: note.title, url: link.absoluteString, note: "", dueAt: nil)
+            } else {
+                store.add(title: note.title.isEmpty ? String(note.body.prefix(80)) : note.title,
+                          url: nil, note: note.body, dueAt: nil)
+            }
+        } else {
+            store.importFile(item.url)
+        }
+        desktopDrop.mode = .tasks
+        syncPanelLayout()
+        panel.placeOnScreen()
+    }
+
+    private func openWorkspace(destination: Destination? = nil) {
+        if let destination { store.destination = destination }
+        NSApp.setActivationPolicy(.regular)
+        if let window = workspaceWindow {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let host = NSHostingView(rootView: MainView(store: store))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Tendedero Workspace"
+        window.minSize = NSSize(width: 820, height: 560)
+        window.contentView = host
+        window.center()
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        workspaceWindow = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === workspaceWindow else { return }
+        // Hide the Dock icon again while Tendedero continues in the menu bar.
+        DispatchQueue.main.async { [weak self] in
+            if self?.workspaceWindow?.isVisible != true {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+
+    private func openWindowCapture() {
+        openWorkspace(destination: .line)
+        store.showingWindowCapture = true
+    }
+
+    private func showIdeaPopover() {
+        guard let button = statusItem.button else { return }
+        reminderPopover?.performClose(nil)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 390, height: 154)
+        popover.contentViewController = NSHostingController(rootView: IdeaCaptureView(
+            store: store,
+            onHang: { [weak self, weak popover] text in
+                guard let self else { return false }
+                let ok = self.store.addIdea(text)
+                if ok {
+                    popover?.performClose(nil)
+                    self.desktopDrop.mode = .tasks
+                }
+                return ok
+            },
+            onCancel: { [weak popover] in popover?.performClose(nil) }
+        ))
+        ideaPopover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func showReminderPopover() {
+        guard let button = statusItem.button else { return }
+        ideaPopover?.performClose(nil)
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 440, height: 286)
+        popover.contentViewController = NSHostingController(rootView: ReminderCaptureView(
+            store: store,
+            onHang: { [weak self, weak popover] title, link, date in
+                guard let self else { return false }
+                let ok = self.store.addReminder(title: title, url: link, reminderAt: date)
+                if ok {
+                    popover?.performClose(nil)
+                    self.desktopDrop.mode = .tasks
+                }
+                return ok
+            },
+            onCancel: { [weak popover] in popover?.performClose(nil) }
+        ))
+        reminderPopover = popover
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: Notifications
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse) async {
+        let id = response.notification.request.identifier
+        await MainActor.run { [weak self] in
+            guard let self,
+                  let taskID = ReminderScheduler.taskID(from: id),
+                  let task = self.store.tasks.first(where: { $0.id == taskID }) else { return }
+            self.store.open(task)
+        }
     }
 
 }

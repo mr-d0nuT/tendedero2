@@ -1,4 +1,37 @@
 import SwiftUI
+import TendederoCore
+
+enum DesktopLineMode: String {
+    case captures
+    case tasks
+}
+
+@MainActor
+final class DesktopDropState: ObservableObject {
+    @Published var mode: DesktopLineMode = .captures
+    @Published private(set) var externalDragActive = false
+    @Published private(set) var externalDragTargeted = false
+    var taskHitRects: [CGRect] = []
+    var dropTargetRect: CGRect = .zero
+    var switcherRect: CGRect = .zero
+
+    func setExternalDragActive(_ value: Bool) {
+        if externalDragActive != value { externalDragActive = value }
+    }
+    func setExternalDragTargeted(_ value: Bool) {
+        if externalDragTargeted != value { externalDragTargeted = value }
+    }
+}
+
+struct DesktopDropTargetRect: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+private struct SwitcherRectKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
 
 enum Layout {
     /// How big the photos hang, from Size in the menu bar. The clip, the rope
@@ -75,6 +108,9 @@ enum Layout {
 
 struct LineView: View {
     @ObservedObject var line: Line
+    @ObservedObject var store: AppStore
+    @ObservedObject var desktopDrop: DesktopDropState
+    @State private var dropTargeted = false
 
     /// While searching, only what matches hangs, from the left as on any
     /// line: no knot, no pinned end, no scroll.
@@ -82,70 +118,182 @@ struct LineView: View {
     private var pinned: Int { line.isSearching ? 0 : line.pinnedLead }
     private var scroll: CGFloat { line.isSearching ? 0 : line.scroll }
 
+    private var dropTargetVisible: Bool {
+        DesktopLineLayout.showsDropTarget(
+            lineRevealed: line.revealed,
+            externalDragActive: desktopDrop.externalDragActive || dropTargeted
+        )
+    }
+    private var dropHighlighted: Bool { dropTargeted || desktopDrop.externalDragTargeted }
+
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
             ZStack(alignment: .topLeading) {
-                Rope(width: width)
+                if desktopDrop.mode == .tasks && !store.pending.isEmpty {
+                    ClotheslineStage(tasks: store.pending, store: store, compact: true, desktop: true)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                } else {
+                    Rope(width: width)
 
-                if line.items.isEmpty {
-                    Hint()
-                        .position(x: width / 2, y: Layout.ropeY(x: width / 2, width: width) + 34)
-                        .transition(.opacity)
+                    if line.items.isEmpty {
+                        Hint()
+                            .position(x: width / 2, y: Layout.ropeY(x: width / 2, width: width) + 34)
+                            .transition(.opacity)
+                    }
+
+                    if !line.isSearching, let x = knotX(width: width) {
+                        Knot()
+                            .position(x: x, y: Layout.ropeY(x: x, width: width) + 0.5)
+                            .transition(.opacity)
+                    }
+
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
+                        let x = Layout.x(index: index, count: shown.count, width: width,
+                                         visible: line.visibleCount, scroll: scroll, pinned: pinned)
+                        let bounds = index >= pinned ? scrollBounds(width: width) : nil
+                        let cardLeft = x - Layout.cardWidth / 2, cardRight = x + Layout.cardWidth / 2
+                        let out = bounds.map { cardLeft < $0.lowerBound || cardRight > $0.upperBound } == true
+                        let fadeIn = bounds.map { bounds -> CGFloat in
+                            let gone = bounds.lowerBound - Layout.cardWidth / 2
+                            let rest = firstLooseX(width: width) - Layout.cardWidth / 2
+                            return min(1, max(0, (cardLeft - gone) / max(1, rest - gone)))
+                        } ?? 1
+                        let ropeY = Layout.ropeY(x: x, width: width)
+                        PeggedView(item: item, line: line)
+                            .frame(width: Layout.cardWidth, height: Layout.panelHeight - ropeY, alignment: .top)
+                            .opacity(min(1, max(0, min(x, width - x) / 90)) * fadeIn
+                                     * (bounds.map { cardRight > $0.upperBound } == true ? 0.35 : 1))
+                            .animation(.easeOut(duration: 0.2), value: out)
+                            .allowsHitTesting(!out)
+                            .transformPreference(HitRectsKey.self) { rects in
+                                if out { rects[item.id] = nil }
+                            }
+                            .zIndex(index < pinned ? 1 : 0)
+                            .transition(.opacity.combined(with: .offset(y: -40)))
+                            .position(x: x, y: ropeY - Layout.pinAbove + (Layout.panelHeight - ropeY) / 2)
+                    }
                 }
 
-                if !line.isSearching, let x = knotX(width: width) {
-                    Knot()
-                        .position(x: x, y: Layout.ropeY(x: x, width: width) + 0.5)
-                        .transition(.opacity)
-                }
-
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, item in
-                    let x = Layout.x(index: index, count: shown.count, width: width,
-                                     visible: line.visibleCount, scroll: scroll, pinned: pinned)
-                    // On a line that scrolls, a photo reaching the edge of the
-                    // screen, or the knot it slips behind, dims and stops taking
-                    // clicks as soon as it starts to.
-                    let bounds = index >= pinned ? scrollBounds(width: width) : nil
-                    let cardLeft = x - Layout.cardWidth / 2, cardRight = x + Layout.cardWidth / 2
-                    let out = bounds.map { cardLeft < $0.lowerBound || cardRight > $0.upperBound } == true
-                    // On the left it fades gradually: whole in the first place,
-                    // gone once halfway behind the limit.
-                    let fadeIn = bounds.map { bounds -> CGFloat in
-                        let gone = bounds.lowerBound - Layout.cardWidth / 2
-                        let rest = firstLooseX(width: width) - Layout.cardWidth / 2
-                        return min(1, max(0, (cardLeft - gone) / max(1, rest - gone)))
-                    } ?? 1
-                    let ropeY = Layout.ropeY(x: x, width: width)
-                    PeggedView(item: item, line: line)
-                        .frame(width: Layout.cardWidth, height: Layout.panelHeight - ropeY, alignment: .top)
-                        // Photos scrolled towards an edge fade out before they reach it.
-                        .opacity(min(1, max(0, min(x, width - x) / 90)) * fadeIn
-                                 * (bounds.map { cardRight > $0.upperBound } == true ? 0.35 : 1))
-                        .animation(.easeOut(duration: 0.2), value: out)
-                        .allowsHitTesting(!out)
-                        .transformPreference(HitRectsKey.self) { rects in
-                            if out { rects[item.id] = nil }
+                // Dynamic dashed drop target shown ONLY while dragging a file,
+                // image, URL, app, or window title bar onto the revealed line.
+                HStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        Image(systemName: "pin")
+                            .font(.system(size: 13, weight: .medium))
+                            .rotationEffect(.degrees(-28))
+                        Text(L("Drop something here"))
+                            .font(LeLaboType.label(11, bold: true))
+                            .textCase(.uppercase)
+                    }
+                    .foregroundStyle(Palette.labelInk)
+                    .frame(width: 230, height: 48)
+                    .background {
+                        ZStack {
+                            LabelPaper()
+                            Palette.labelInk.opacity(dropHighlighted ? 0.18 : 0)
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: DesktopDropTargetRect.self,
+                                                       value: proxy.frame(in: .named("desktopLine")))
+                            }
                         }
-                        .zIndex(index < pinned ? 1 : 0)
-                        // Left out of a search, a photo rises out of sight
-                        // instead of falling: it is still on the line.
-                        .transition(.opacity.combined(with: .offset(y: -40)))
-                        .position(x: x, y: ropeY - Layout.pinAbove + (Layout.panelHeight - ropeY) / 2)
+                    }
+                    .overlay {
+                        Rectangle().stroke(
+                            Palette.labelInk.opacity(dropHighlighted ? 0.98 : 0.80),
+                            style: StrokeStyle(lineWidth: dropHighlighted ? 2 : 1.2, dash: [7, 5])
+                        )
+                    }
+                    .shadow(color: .black.opacity(dropHighlighted ? 0.34 : 0.22), radius: 5, y: 2)
+                    .scaleEffect(dropHighlighted ? 1.015 : 1)
+                    .animation(.easeOut(duration: 0.14), value: dropHighlighted)
+                    .opacity(dropTargetVisible ? 1 : 0)
+                    .animation(.easeOut(duration: 0.14), value: dropTargetVisible)
+                    .contentShape(Rectangle())
+                    .onDrop(of: DropSupport.acceptedContentTypes, isTargeted: $dropTargeted) {
+                        store.acceptDrop($0)
+                    }
+                    .allowsHitTesting(dropTargetVisible)
+                    Spacer()
+                }
+                .padding(.top, 34)
+                .zIndex(200_000)
+
+                // Compact mode switcher appears only when workspace tasks exist.
+                if !store.pending.isEmpty {
+                    HStack {
+                        Spacer()
+                        HStack(spacing: 2) {
+                            modePill(L("Captures"), count: line.liveCount, active: desktopDrop.mode == .captures) {
+                                desktopDrop.mode = .captures
+                            }
+                            modePill(L("Tasks"), count: store.pending.count, active: desktopDrop.mode == .tasks) {
+                                desktopDrop.mode = .tasks
+                            }
+                        }
+                        .padding(3)
+                        .glassFrame(capsule: true)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear.preference(key: SwitcherRectKey.self,
+                                                       value: proxy.frame(in: .named("desktopLine")))
+                            }
+                        )
+                        Spacer()
+                    }
+                    .padding(.top, desktopDrop.mode == .tasks ? 268 : max(Layout.panelHeight - 36, 120))
+                    .zIndex(150_000)
                 }
             }
+            .coordinateSpace(name: "desktopLine")
             .animation(.spring(response: 0.55, dampingFraction: 0.78), value: shown.map(\.id))
             .animation(.easeInOut(duration: 0.3), value: line.items.isEmpty)
             .animation(.spring(response: 0.55, dampingFraction: 0.78), value: line.items.map(\.kept))
             // Tucked away, the whole line waits above the top edge and slides
             // out from under the menu bar, the way an auto-hiding Dock does.
-            .offset(y: line.revealed ? 0 : -(Layout.panelHeight + 12))
+            .offset(y: line.revealed ? 0 : -(geo.size.height + 16))
             .animation(line.revealed ? .spring(response: 0.42, dampingFraction: 0.82)
                                      : .easeIn(duration: 0.22), value: line.revealed)
         }
         .onPreferenceChange(HitRectsKey.self) { rects in
             line.hitRects = rects
         }
+        .onPreferenceChange(DesktopHitRects.self) { rects in
+            desktopDrop.taskHitRects = rects
+        }
+        .onPreferenceChange(DesktopDropTargetRect.self) { rect in
+            desktopDrop.dropTargetRect = rect
+        }
+        .onPreferenceChange(SwitcherRectKey.self) { rect in
+            desktopDrop.switcherRect = rect
+        }
+        .onChange(of: dropTargeted) { _, isTargeted in
+            store.dragTargeted = line.revealed && isTargeted
+        }
+        .onChange(of: store.pending.isEmpty) { _, isEmpty in
+            if isEmpty && desktopDrop.mode == .tasks {
+                desktopDrop.mode = .captures
+            }
+        }
+        .onDisappear { store.dragTargeted = false }
+    }
+
+    private func modePill(_ title: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                    .opacity(active ? 0.8 : 0.55)
+            }
+            .foregroundStyle(active ? Color.primary : Color.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(active ? Color.primary.opacity(0.12) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     /// Where the first photo past the pinned ones hangs at rest on a

@@ -56,6 +56,18 @@ for dir in Sources/Tendedero/Resources/*.lproj; do
   LANGUAGES="$LANGUAGES<string>$(basename "$dir" .lproj)</string>"
 done
 
+# Companion Chrome extension, native messaging host, and attribution notices.
+if [ -d "ChromeExtension" ]; then
+  cp -R ChromeExtension "$APP/Contents/Resources/"
+fi
+if [ -f "NativeHost/capture-host.py" ]; then
+  mkdir -p "$APP/Contents/Resources/NativeHost"
+  cp NativeHost/capture-host.py "$APP/Contents/Resources/NativeHost/"
+fi
+if [ -f "THIRD_PARTY_NOTICES.md" ]; then
+  cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -80,6 +92,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <string>Tendedero watches the folder you chose so it can hang new images on the line.</string>
   <key>NSDownloadsFolderUsageDescription</key>
   <string>Tendedero watches the folder you chose so it can hang new images on the line.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Tendedero saves a local preview image when you capture an app window.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Tendedero asks Chrome, Typora, and other source apps to reopen pages or documents you hung on the line.</string>
   <key>NSServices</key>
   <array>
     <dict>
@@ -102,7 +118,8 @@ if [ -n "$IDENTITY" ]; then
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
   echo "Signed with $IDENTITY"
 else
-  codesign --force --deep --sign - "$APP" >/dev/null
+  codesign --force --deep --sign - \
+    --requirements '=designated => identifier "app.tendedero.Tendedero"' "$APP" >/dev/null
   echo "Signed ad hoc (no Developer ID found)"
 fi
 echo "Built $APP"

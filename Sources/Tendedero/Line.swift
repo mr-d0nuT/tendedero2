@@ -3,6 +3,8 @@ import AVFoundation
 import Combine
 import ImageIO
 import os
+import PDFKit
+import TendederoCore
 import UniformTypeIdentifiers
 
 let log = Logger(subsystem: "app.tendedero.Tendedero", category: "line")
@@ -265,6 +267,8 @@ final class Line: ObservableObject {
     var onHold: ((UUID) -> Void)?
     /// A click on a held photo's faded trace: it comes back.
     var onHangBack: ((UUID) -> Void)?
+    /// Send a screenshot, note, or link into the persistent task workspace.
+    var onPromoteToWorkspace: ((UUID) -> Void)?
 
     func drop(_ id: UUID, quietly: Bool = false) {
         guard let i = items.firstIndex(where: { $0.id == id }), !items[i].falling else { return }
@@ -1328,6 +1332,13 @@ let selfCopyType = NSPasteboard.PasteboardType("app.tendedero.SelfCopy")
 func makeThumbnail(_ url: URL, maxPixels: Int = Int(320 * Layout.size.scale), full: Bool = false) -> NSImage? {
     if isRecording(url) { return firstFrame(url, maxPixels: maxPixels) }
     if isText(url) { return MainActor.assumeIsolated { noteCard(url, maxPixels: maxPixels, full: full) } }
+    if url.pathExtension.lowercased() == "pdf",
+       let doc = PDFDocument(url: url), let page = doc.page(at: 0) {
+        let bounds = page.bounds(for: .mediaBox)
+        let scale = min(CGFloat(maxPixels) / max(bounds.width, 1), CGFloat(maxPixels) / max(bounds.height, 1))
+        let target = NSSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        return page.thumbnail(of: target, for: .mediaBox)
+    }
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
     let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,

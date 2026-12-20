@@ -169,3 +169,19 @@
 
 /* Only on this desktop */
 "Only on this desktop" = "Only on this desktop";
+
+/* Workspace & Hang Later features */
+"Capture App Window…" = "Capture App Window…";
+"Captures" = "Captures";
+"Connect Chrome…" = "Connect Chrome…";
+"Done Spike (%d)…" = "Done Spike (%d)…";
+"Done Spike…" = "Done Spike…";
+"Drop something here" = "Drop something here";
+"Hang a Reminder…" = "Hang a Reminder…";
+"Hang an Idea…" = "Hang an Idea…";
+"Join Meeting" = "Join Meeting";
+"Open Workspace…" = "Open Workspace…";
+"Send to Workspace" = "Send to Workspace";
+"Tasks" = "Tasks";
+"Workspace" = "Workspace";
+"Workspace Settings…" = "Workspace Settings…";

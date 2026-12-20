@@ -167,3 +167,19 @@
 
 /* Only on this desktop */
 "Only on this desktop" = "仅在此桌面";
+
+/* 工作区与 Hang Later 功能 */
+"Capture App Window…" = "截取 App 窗口…";
+"Captures" = "截图与剪贴板";
+"Connect Chrome…" = "连接 Chrome…";
+"Done Spike (%d)…" = "完成钉 (%d)…";
+"Done Spike…" = "完成钉…";
+"Drop something here" = "把内容拖到这里";
+"Hang a Reminder…" = "挂一个提醒…";
+"Hang an Idea…" = "晾一个想法…";
+"Join Meeting" = "加入会议";
+"Open Workspace…" = "打开工作区…";
+"Send to Workspace" = "发送到工作区";
+"Tasks" = "待办";
+"Workspace" = "工作区";
+"Workspace Settings…" = "工作区设置…";

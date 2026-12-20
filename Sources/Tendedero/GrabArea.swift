@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TendederoCore
 import UniformTypeIdentifiers
 
 /// Bridges each photo to AppKit's drag and drop, so it can be dragged into
@@ -97,8 +98,9 @@ struct GrabArea: NSViewRepresentable {
             menu.addItem(ClosureMenuItem(L("Copy Path")) { line.copyPath([id]) })
             menu.addItem(ClosureMenuItem(L("Open")) { line.openFile(id) })
             if let url = view?.url { menu.addItem(openWithItem(url, id: id)) }
-            if isText(item.url), Note.cached(item.url)?.link != nil {
-                menu.addItem(ClosureMenuItem(L("Open Link")) { line.openLink(id) })
+            if isText(item.url), let link = Note.cached(item.url)?.link {
+                let title = MeetingLink.platform(for: link) != nil ? L("Join Meeting") : L("Open Link")
+                menu.addItem(ClosureMenuItem(title) { line.openLink(id) })
             }
             menu.addItem(ClosureMenuItem(L("Quick Look")) { line.quickLook(id) })
             if !isRecording {
@@ -106,6 +108,9 @@ struct GrabArea: NSViewRepresentable {
             }
             if !isRecording && !isText(item.url) {
                 menu.addItem(ClosureMenuItem(L("Markup")) { line.markup(id) })
+            }
+            if line.onPromoteToWorkspace != nil {
+                menu.addItem(ClosureMenuItem(L("Send to Workspace")) { line.onPromoteToWorkspace?(id) })
             }
             menu.addItem(ClosureMenuItem(L("Show in Finder")) { line.reveal(id) })
             if let view, let url = view.url, let window = view.window {

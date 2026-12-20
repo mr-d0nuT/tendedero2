@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TendederoCore
 import UniformTypeIdentifiers
 
 /// Where copied text and links are kept: next to the screenshots folder, not
@@ -211,17 +212,26 @@ struct NoteSheet: View {
                 .padding(.horizontal, 6 * u)
                 .padding(.top, 2.5 * u)
             VStack(alignment: .leading, spacing: 3 * u) {
-                if note.link != nil {
+                if let link = note.link {
+                    let platform = MeetingLink.platform(for: link)
                     HStack(spacing: 4 * u) {
-                        Image(systemName: "link")
+                        Image(systemName: platform == nil ? "link" : "video.fill")
                             .font(.system(size: 9.5 * u, weight: .semibold))
-                            .foregroundStyle(dark ? Color(red: 0.9, green: 0.706, blue: 0.133) : Color(red: 0.788, green: 0.604, blue: 0))
+                            .foregroundStyle(platform != nil
+                                             ? Color.accentColor
+                                             : (dark ? Color(red: 0.9, green: 0.706, blue: 0.133) : Color(red: 0.788, green: 0.604, blue: 0)))
                         Text(note.title)
                             .font(.system(size: 11.5 * u, weight: .bold))
                             .foregroundStyle(dark ? Color(white: 0.96) : Color(white: 0.11))
                             .lineLimit(1)
                     }
                     .layoutPriority(1)
+                    if let platform {
+                        Text(platform.displayName)
+                            .font(.system(size: 7.5 * u, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                    }
                     if !note.linkPath.isEmpty {
                         Text(note.linkPath)
                             .font(.system(size: 8.5 * u))

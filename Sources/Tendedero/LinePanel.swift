@@ -1,4 +1,5 @@
 import AppKit
+import TendederoCore
 
 /// A transparent strip along the top of the screen that floats over every
 /// app and every Space except full screen ones, never takes focus, and lets clicks pass through
@@ -43,10 +44,22 @@ final class LinePanel: NSPanel {
             ?? NSScreen.main ?? NSScreen.screens.first
     }
 
+    /// Vertical position along the screen from 0 (top) to 1 (bottom above Dock).
+    var verticalPosition: Double = 0
+    /// Optional taller height when displaying spatial workspace task cards.
+    var heightOverride: CGFloat? = nil
+
     func placeOnScreen(_ screen: NSScreen? = nil) {
         guard let visible = (screen ?? LinePanel.screenUnderPointer())?.visibleFrame else { return }
-        let target = NSRect(x: visible.minX, y: visible.maxY - Layout.panelHeight,
-                            width: visible.width, height: Layout.panelHeight)
+        let height = heightOverride ?? Layout.panelHeight
+        let originY = DesktopLineLayout.verticalOrigin(
+            visibleMinY: Double(visible.minY),
+            visibleHeight: Double(visible.height),
+            panelHeight: Double(height),
+            position: verticalPosition
+        )
+        let target = NSRect(x: visible.minX, y: CGFloat(originY),
+                            width: visible.width, height: height)
         if frame != target { setFrame(target, display: true) }
     }
 }

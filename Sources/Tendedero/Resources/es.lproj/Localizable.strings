@@ -167,3 +167,19 @@
 
 /* Only on this desktop */
 "Only on this desktop" = "Solo en este escritorio";
+
+/* Espacio de trabajo y funciones de Hang Later */
+"Capture App Window…" = "Capturar ventana de app…";
+"Captures" = "Capturas";
+"Connect Chrome…" = "Conectar Chrome…";
+"Done Spike (%d)…" = "Pincho de completadas (%d)…";
+"Done Spike…" = "Pincho de completadas…";
+"Drop something here" = "Suelta algo aquí";
+"Hang a Reminder…" = "Colgar un recordatorio…";
+"Hang an Idea…" = "Colgar una idea…";
+"Join Meeting" = "Unirse a la reunión";
+"Open Workspace…" = "Abrir espacio de trabajo…";
+"Send to Workspace" = "Enviar al espacio de trabajo";
+"Tasks" = "Tareas";
+"Workspace" = "Espacio de trabajo";
+"Workspace Settings…" = "Ajustes del espacio de trabajo…";
